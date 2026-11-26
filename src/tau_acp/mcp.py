@@ -1,323 +1,176 @@
-"""A stdio MCP client: the 2025-11-25 handshake, ``tools/list`` and ``tools/call``.
+"""The editor's MCP servers, handed to τ's ``mcp`` built-in (D24 section 12).
 
-Messages are newline-delimited JSON-RPC. We offer no client capabilities, so a request from
-the server is answered ``-32601``. ``env`` values are never logged or put in an error.
+tau-acp starts no MCP server. It writes the servers of ``session/new`` to a ``.mcp.json``-format
+file in a private directory and starts ``tau serve`` with ``TAU_MCP_CONFIG`` naming it and the
+``mcp`` extension on. Every ``env`` and ``headers`` value goes to the serve's environment instead
+of the file, and the file refers to it as ``${TAU_ACP_MCP_n}``: a secret is never on disk. The
+same is done to a command, argument or URL that holds a ``${``, which τ would expand, and for which
+its files have no escape. Nothing here prints a value.
 """
 
-import asyncio
-import contextlib
 import json
 import os
-import signal
+import re
+import shutil
+import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tau_acp import __version__
-from tau_acp.child import Child, close_all, signal_all, tied
-from tau_acp.jsonrpc import INVALID_PARAMS, METHOD_NOT_FOUND, TOO_LONG, RpcError, log, read_line
+from tau_acp.jsonrpc import INVALID_PARAMS, RpcError, log
 
-PROTOCOL_VERSION = "2025-11-25"
-START_TIMEOUT = 60.0  # the handshake and each tools/list page
-STOP_GRACE = 3.0  # between closing stdin, SIGTERM and SIGKILL
-READ_LIMIT = 1 << 26
-
-
-class McpError(Exception):
-    """The server answered a request with a JSON-RPC error."""
-
-
-class McpMalformed(McpError):
-    """The server sent something that is not valid JSON-RPC or MCP. The message completes
-    ``MCP server <name> ...``. The server is not given up on: a line that cannot be read is
-    skipped, and the requests waiting for an answer fail with this."""
-
-
-class McpExited(Exception):
-    """The server process exited."""
-
-    def __init__(self, name: str) -> None:
-        super().__init__(f"MCP server {name} exited")
-
-
-class McpStartError(Exception):
-    """A server could not be started; the message names it."""
+CONFIG_VARIABLE = "TAU_MCP_CONFIG"
+SERVE_ARGS = ("--set", "load.mcp=true")
+VARIABLE_PREFIX = "TAU_ACP_MCP_"
+_NAME = re.compile(r"[A-Za-z0-9_-]+")  # τ's rule for a server name, which `__` also breaks
 
 
 @dataclass(frozen=True)
-class McpSpec:
-    """One stdio entry of ``mcpServers``."""
+class McpServers:
+    """The editor's servers as τ reads them: ``servers`` is the ``mcpServers`` object of the file,
+    ``environ`` what its ``${TAU_ACP_MCP_n}`` references name. Equal when the editor asked the
+    same; neither is shown by ``repr``."""
 
-    name: str
-    command: str
-    args: list[str]
-    env: dict[str, str] = field(repr=False)
+    servers: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
+    environ: dict[str, str] = field(default_factory=dict, repr=False)
 
-
-@dataclass(frozen=True)
-class McpTool:
-    """A tool a server lists."""
-
-    name: str
-    description: str
-    schema: dict[str, Any]
+    def __bool__(self) -> bool:
+        return bool(self.servers)
 
 
-def parse_servers(servers: Any) -> list[McpSpec]:
-    """The stdio entries of ``mcpServers``; ``-32602`` for anything else."""
+def parse_servers(servers: Any) -> McpServers:
+    """The ``mcpServers`` of ``session/new`` as τ's ``.mcp.json`` entries; ``-32602`` for anything
+    wrong, which does not repeat a value."""
     if not isinstance(servers, list):
         raise RpcError(INVALID_PARAMS, "mcpServers must be an array")
-    specs: list[McpSpec] = []
+    held = _Held()
     for entry in servers:
-        spec = _spec(entry)
-        if any(spec.name == other.name for other in specs):
-            raise RpcError(INVALID_PARAMS, f"two MCP servers are named {spec.name!r}")
-        specs.append(spec)
-    return specs
+        _entry(entry, held)
+    return McpServers(held.servers, held.environ)
 
 
-def _spec(entry: Any) -> McpSpec:
+class _Held:
+    def __init__(self) -> None:
+        self.servers: dict[str, dict[str, Any]] = {}
+        self.environ: dict[str, str] = {}
+
+    def hide(self, value: str) -> str:
+        """The text for ``value`` in the file: a reference to the serve's environment."""
+        name = f"{VARIABLE_PREFIX}{len(self.environ)}"
+        self.environ[name] = value
+        return f"${{{name}}}"
+
+    def plain(self, value: str) -> str:
+        """``value`` as it is, unless τ would read a ``${`` in it."""
+        return self.hide(value) if "${" in value else value
+
+
+def _entry(entry: Any, held: _Held) -> None:
     if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
         raise RpcError(INVALID_PARAMS, "an mcpServers entry needs a string name")
     name = entry["name"]
-    kind = entry.get("type", "stdio")
-    if kind in ("http", "sse"):
+    if not _NAME.fullmatch(name) or "__" in name:
         raise RpcError(
             INVALID_PARAMS,
-            f"MCP server {name!r}: tau-acp supports stdio MCP servers only "
-            "(mcpCapabilities http/sse are false)",
+            f"MCP server name {name!r} must be ASCII letters, digits, _ and -, without `__`",
         )
-    if kind != "stdio":
+    if name in held.servers:
+        raise RpcError(INVALID_PARAMS, f"two MCP servers are named {name!r}")
+    kind = entry.get("type", "stdio")
+    if kind == "http":
+        held.servers[name] = _http(name, entry, held)
+    elif kind == "stdio":
+        held.servers[name] = _stdio(name, entry, held)
+    elif kind == "sse":
+        raise RpcError(
+            INVALID_PARAMS,
+            f"MCP server {name!r}: tau-acp supports stdio and http MCP servers only "
+            "(mcpCapabilities sse is false)",
+        )
+    else:
         raise RpcError(INVALID_PARAMS, f"MCP server {name!r}: unknown type {kind!r}")
-    command, args, env = entry.get("command"), entry.get("args", []), entry.get("env", [])
+
+
+def _stdio(name: str, entry: dict[str, Any], held: _Held) -> dict[str, Any]:
+    command, args = entry.get("command"), entry.get("args", [])
     if not isinstance(command, str) or not command:
         raise RpcError(INVALID_PARAMS, f"MCP server {name!r}: command must be a string")
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         raise RpcError(INVALID_PARAMS, f"MCP server {name!r}: args must be strings")
+    env = _pairs(name, entry, "env", held)
+    return {
+        "command": held.plain(command),
+        "args": [held.plain(a) for a in args],
+        **({"env": env} if env else {}),
+    }
+
+
+def _http(name: str, entry: dict[str, Any], held: _Held) -> dict[str, Any]:
+    url = entry.get("url")
+    if not isinstance(url, str) or not url:
+        raise RpcError(INVALID_PARAMS, f"MCP server {name!r}: url must be a string")
+    headers = _pairs(name, entry, "headers", held)
+    return {"type": "http", "url": held.plain(url), **({"headers": headers} if headers else {})}
+
+
+def _pairs(name: str, entry: dict[str, Any], key: str, held: _Held) -> dict[str, str]:
+    """The ``{name, value}`` list ``key`` of an entry, as an object whose values are hidden."""
+    items = entry.get(key, [])
     try:
-        pairs = {item["name"]: item["value"] for item in env}
+        pairs = {item["name"]: item["value"] for item in items}
         assert all(isinstance(k, str) and isinstance(v, str) for k, v in pairs.items())
+        assert len(pairs) == len(items)
     except (TypeError, KeyError, AssertionError):
         raise RpcError(
-            INVALID_PARAMS, f"MCP server {name!r}: env must be {{name, value}} strings"
+            INVALID_PARAMS, f"MCP server {name!r}: {key} must be unique {{name, value}} strings"
         ) from None
-    return McpSpec(name, command, args, pairs)
+    return {k: held.hide(v) for k, v in pairs.items()}
 
 
-class McpClient:
-    """One running MCP server."""
+class McpFile:
+    """The private directory (mode 700) of a session's ``mcp.json`` (mode 600): it is made with
+    ``write`` and removed with ``remove``, when the session is released."""
 
-    def __init__(self, name: str, process: asyncio.subprocess.Process) -> None:
-        self.name = name
-        self._process = process
-        self._child = Child(process)
-        self._pending: dict[int, asyncio.Future[Any]] = {}
-        self._next_id = 0
-        self._exited = False
-        self._has_tools = False
-        self._reader = asyncio.create_task(self._read())
+    def __init__(self, directory: Path, servers: McpServers) -> None:
+        self._directory = directory
+        self._servers = servers
 
     @classmethod
-    async def start(cls, spec: McpSpec, cwd: Path) -> "McpClient":
-        """Spawn the server, shake hands and list its tools (see ``tools``)."""
+    def write(cls, servers: McpServers) -> "McpFile":
+        base = os.environ.get("XDG_RUNTIME_DIR")
+        if not base or not Path(base).is_dir():
+            base = tempfile.gettempdir()
+        directory = Path(tempfile.mkdtemp(prefix="tacp", dir=base))  # 700
+        made = cls(directory, servers)
         try:
-            process = await asyncio.create_subprocess_exec(
-                spec.command,
-                *spec.args,
-                cwd=cwd,
-                env={**os.environ, **spec.env},
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                limit=READ_LIMIT,
-                start_new_session=True,  # its own process group, signalled whole when it stops
-                preexec_fn=tied(),
-            )
-        except OSError as error:
-            raise McpStartError(
-                f"MCP server {spec.name}: cannot start {spec.command}: {error.strerror}"
-            ) from None
-        client = cls(spec.name, process)
-        try:
-            async with asyncio.timeout(START_TIMEOUT):
-                await client._handshake()
-        except (McpError, McpExited, TimeoutError) as error:
-            await client.stop()
-            reason = str(error) or "timed out"
-            raise McpStartError(f"MCP server {spec.name}: {reason}") from None
+            descriptor = os.open(made.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w") as file:
+                json.dump({"mcpServers": servers.servers}, file)
         except BaseException:
-            await client.stop()
+            made.remove()
             raise
-        return client
+        return made
 
-    async def _handshake(self) -> None:
-        result = await self.request(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "tau-acp", "version": __version__},
-            },
+    @property
+    def path(self) -> Path:
+        return self._directory / "mcp.json"
+
+    @property
+    def serve_args(self) -> Sequence[str]:
+        """What ``tau serve`` needs to start the servers: the ``mcp`` extension on."""
+        return SERVE_ARGS
+
+    @property
+    def environ(self) -> dict[str, str]:
+        """What it needs in its environment: the file, after any τ was already given, which the
+        file wins from, and the values the file refers to."""
+        named = [*filter(None, [os.environ.get(CONFIG_VARIABLE)]), str(self.path)]
+        return {**self._servers.environ, CONFIG_VARIABLE: os.pathsep.join(named)}
+
+    def remove(self) -> None:
+        """Remove the directory; what cannot be removed is logged."""
+        shutil.rmtree(
+            self._directory,
+            onexc=lambda _function, path, error: log(f"cannot remove {path}: {error!r}"),
         )
-        self._has_tools = "tools" in (result.get("capabilities") or {})
-        self._write({"jsonrpc": "2.0", "method": "notifications/initialized"})
-
-    async def tools(self) -> list[McpTool]:
-        """The server's tools, following ``nextCursor``."""
-        listed: list[McpTool] = []
-        cursor: str | None = None
-        try:
-            async with asyncio.timeout(START_TIMEOUT):
-                while self._has_tools:
-                    result = await self.request("tools/list", {"cursor": cursor} if cursor else {})
-                    for tool in result.get("tools", []):
-                        schema = tool.get("inputSchema") or {"type": "object"}
-                        listed.append(McpTool(tool["name"], tool.get("description", ""), schema))
-                    cursor = result.get("nextCursor")
-                    if not cursor:
-                        break
-        except (McpError, McpExited, TimeoutError, KeyError, TypeError, AttributeError) as error:
-            raise McpStartError(
-                f"MCP server {self.name}: tools/list failed: {error or 'timed out'}"
-            ) from None
-        return listed
-
-    async def call(self, tool: str, arguments: Any) -> dict[str, Any]:
-        """``tools/call``. Cancelling this coroutine sends ``notifications/cancelled``."""
-        return await self.request(
-            "tools/call", {"name": tool, "arguments": arguments}, cancel_reason="cancelled by τ"
-        )
-
-    async def request(
-        self, method: str, params: dict[str, Any], cancel_reason: str | None = None
-    ) -> Any:
-        """Send a request and wait for its result."""
-        if self._exited:
-            raise McpExited(self.name)
-        self._next_id += 1
-        ident = self._next_id
-        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-        self._pending[ident] = future
-        self._write({"jsonrpc": "2.0", "id": ident, "method": method, "params": params})
-        try:
-            return await future
-        except asyncio.CancelledError:
-            if cancel_reason is not None and not self._exited:
-                note = {"requestId": ident, "reason": cancel_reason}
-                self._write({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": note})
-            raise
-        finally:
-            self._pending.pop(ident, None)
-
-    def _write(self, message: dict[str, Any]) -> None:
-        stdin = self._process.stdin
-        assert stdin is not None
-        with contextlib.suppress(ConnectionError, RuntimeError):
-            stdin.write(json.dumps(message).encode() + b"\n")
-
-    async def _read(self) -> None:
-        stdout = self._process.stdout
-        assert stdout is not None
-        try:
-            while (line := await read_line(stdout)) is not None:
-                if line is TOO_LONG:
-                    self._malformed(f"a line longer than {READ_LIMIT} bytes")
-                else:
-                    self._dispatch(line)
-        finally:
-            self._exited = True
-            for future in self._pending.values():
-                if not future.done():
-                    future.set_exception(McpExited(self.name))
-
-    def _malformed(self, why: str) -> None:
-        """A message that cannot be read answers no request in particular, so every request
-        waiting fails with it. The server is still used."""
-        log(f"MCP server {self.name}: sent a malformed message ({why}); its pending requests fail")
-        for future in self._pending.values():
-            if not future.done():
-                future.set_exception(McpMalformed(f"sent a malformed message ({why})"))
-
-    def _dispatch(self, line: bytes) -> None:
-        try:
-            message = json.loads(line)
-        except (ValueError, RecursionError):
-            self._malformed("not JSON")
-            return
-        if not isinstance(message, dict):
-            self._malformed("not a JSON object")
-            return
-        ident, method = message.get("id"), message.get("method")
-        if method is None:
-            self._resolve(ident, message)
-        elif ident is None:
-            log(f"MCP server {self.name}: ignored notification {method}")
-        elif method == "ping":  # a ping is answered whatever else we offer
-            self._write({"jsonrpc": "2.0", "id": ident, "result": {}})
-        else:
-            error = {"code": METHOD_NOT_FOUND, "message": "tau-acp offers no client capabilities"}
-            self._write({"jsonrpc": "2.0", "id": ident, "error": error})
-
-    def _resolve(self, ident: Any, message: dict[str, Any]) -> None:
-        future = self._pending.get(ident) if isinstance(ident, int) else None
-        if future is None or future.done():
-            return
-        error, result = message.get("error"), message.get("result")
-        if error is not None:
-            if isinstance(error, dict) and isinstance(error.get("message"), str):
-                future.set_exception(McpError(error["message"]))
-            else:
-                future.set_exception(McpMalformed(f"returned a malformed error: {error!r:.80}"))
-        elif isinstance(result, dict):
-            future.set_result(result)
-        else:
-            future.set_exception(McpMalformed(f"returned a malformed result: {result!r:.80}"))
-
-    async def stop(self) -> None:
-        """Close its stdin, wait, SIGTERM, wait, SIGKILL. The signals go to its whole process
-        group while it runs; what was in the group when the stop began also gets SIGTERM after
-        it exits. A server that exited before the stop began is not signalled at all, nor is
-        anything it left: its pid and group id may name someone else's processes by now."""
-        process = self._process
-        group = self._child.group()
-        try:
-            if process.returncode is None:
-                assert process.stdin is not None
-                with contextlib.suppress(ConnectionError, RuntimeError):
-                    process.stdin.close()
-                if not await self._exits():
-                    self._child.send_group(signal.SIGTERM)
-                    if not await self._exits():
-                        self._child.send_group(signal.SIGKILL)
-                        await process.wait()
-            signal_all(group, signal.SIGTERM)  # what is left of the group
-        finally:
-            close_all(group)
-            self._child.close()
-        self._reader.cancel()
-        await asyncio.gather(self._reader, return_exceptions=True)
-
-    async def _exits(self) -> bool:
-        try:
-            await asyncio.wait_for(self._process.wait(), STOP_GRACE)
-        except TimeoutError:
-            return False
-        return True
-
-
-def outcome(result: dict[str, Any]) -> dict[str, str]:
-    """A ``tools/call`` result as the relay's reply: ``{"ok": text}`` or ``{"err": text}``.
-    ``McpMalformed`` if the result is not an MCP tool result."""
-    content = result.get("content") or []
-    if not isinstance(content, list) or not all(isinstance(block, dict) for block in content):
-        raise McpMalformed(f"returned a malformed result: content is {content!r:.80}")
-    lines: list[str] = []
-    texts = 0
-    for block in content:
-        if block.get("type") == "text":
-            texts += 1
-            lines.append(str(block.get("text", "")))
-        else:
-            lines.append(f"[{block.get('type')} content omitted: τ tool results are text]")
-    if not texts and result.get("structuredContent") is not None:
-        lines.insert(0, json.dumps(result["structuredContent"]))
-    return {("err" if result.get("isError") else "ok"): "\n".join(lines)}

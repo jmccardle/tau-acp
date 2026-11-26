@@ -24,8 +24,8 @@ Works now:
   ACP's `notice` update for an editor that advertises it).
 - Images in prompts: an image block goes to τ with the text, if the model takes images (τ
   refuses it otherwise, and you see why). A session's images come back when it is loaded.
-- Context use: a `usage_update` after each reply, for a model whose τ config sets
-  `context_window`.
+- Context use and cost: a `usage_update` after each reply, for a model whose `context_window` τ
+  reports (`models()`), with the session's cost in USD when τ has a price for the model.
 - Tool permissions: when τ asks (for example with a `permissions.ask` rule), the editor gets a
   `session/request_permission` with allow once / always allow / reject. The request always shows
   the question's own text, and names the tool call only when the text identifies exactly one.
@@ -36,17 +36,16 @@ Works now:
   typed. An unknown `/word` goes to the model as text.
 - Closing stdin (or SIGTERM) stops every `tau serve` it started and exits 0.
 
-- MCP servers, stdio only: the `mcpServers` of `session/new` and `session/load` are started
-  (in the session's directory, without a shell) before `tau serve`, and their tools reach the
-  model as `mcp__<server>__<tool>`, through a small τ extension tau-acp loads with `-e`. They
-  show in the editor like any τ tool and ask permission the same way. Results are text: an
-  image or other non-text block becomes a line saying it was omitted. A server that cannot
-  start fails `session/new` with an error naming it; one that exits mid-session fails its
-  tool calls. `http`/`sse` entries are refused.
+- MCP servers (stdio and http): the `mcpServers` of `session/new` and `session/load` are written to
+  a private `mcp.json` that τ's `mcp` built-in reads (`TAU_MCP_CONFIG`, with `mcp` turned on for
+  that session), so their tools reach the model as `mcp__<server>__<tool>`, show in the editor
+  like any τ tool and ask permission the same way. Keys and tokens in a server's `env` or
+  `headers` go to τ through its environment, not the file. A server that cannot start is
+  skipped, and τ says so in an error notice; the session works without it.
 
 Limits, by decision:
 
-- MCP servers are stdio only (`http`/`sse` are refused).
+- `sse` MCP servers are refused (τ does not support the transport).
 - No `fs/*` or `terminal/*` client methods: τ's own tools work on the local files.
 - No audio prompts. An image a τ tool returns shows as a line, `[image WxH mime]`, after the
   result's text.

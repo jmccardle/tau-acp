@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from tau import (
@@ -25,6 +26,7 @@ from tau import (
     Form,
     ImageInput,
     Live,
+    ModelInfo,
     Notice,
     OpenQuestion,
     Parsed,
@@ -42,7 +44,6 @@ Emit = Callable[[translate.Update], Awaitable[None]]
 Ask = Callable[[Params], Awaitable[Any]]
 ModelChanged = Callable[[str | None], Awaitable[None]]
 Elicit = Callable[[Params], Awaitable[Any]]
-ContextWindow = Callable[[str | None], int | None]
 PERMISSIONS = "permissions"
 PERMISSION_VALUES = ["yes", "always", "no"]
 PROGRESS_TAIL = 1 << 16  # characters of a running tool's output sent in a progress update
@@ -53,8 +54,7 @@ class Editor:
     """How the follower talks to the editor: the session's cwd, and sending an update, a
     ``session/request_permission`` and an ``elicitation/create`` (whose results it returns) for the
     session. ``elicit`` is None when the editor did not advertise form elicitation, and
-    ``native_notices`` says whether it takes ACP's ``notice`` update. ``window`` is the context
-    window of a model, for ``usage_update``."""
+    ``native_notices`` says whether it takes ACP's ``notice`` update."""
 
     cwd: str
     emit: Emit
@@ -62,7 +62,6 @@ class Editor:
     model_changed: ModelChanged
     elicit: Elicit | None
     native_notices: bool
-    window: ContextWindow
 
 
 class Follower:
@@ -81,7 +80,8 @@ class Follower:
         self._model_changed = editor.model_changed
         self._elicit = editor.elicit
         self._native_notices = editor.native_notices
-        self._window = editor.window
+        self.models: dict[str, ModelInfo] = {}  # τ's ``models()``, by name
+        self._cost: Decimal | None = Decimal(0)  # of the replies heard; None once one has no price
         self._forms: tuple[Form, ...] | None = None  # the last Commands heard
         self._announced: dict[str, Any] | None = None  # the last command list sent
         self._announcing = False  # whether the editor knows the session: commands may be sent
@@ -117,6 +117,11 @@ class Follower:
         if update != self._announced:
             self._announced = update
             await self._emit(update)
+
+    async def load_models(self) -> None:
+        """Ask τ for its models (at connect, and on each ``Commands``): they give the context
+        window and the price of the model the cursor is on."""
+        self.models = {model.name: model for model in await self._client.models()}
 
     # Between prompts
 
@@ -365,6 +370,7 @@ class Follower:
                 await self._appended(node)
         elif isinstance(event, Commands):
             self._forms = event.forms
+            await self.load_models()
             await self._send_commands()
         elif isinstance(event, Notice):
             await self._notice(event)
@@ -425,13 +431,26 @@ class Follower:
 
     def _usage(self, node: Any) -> list[translate.Update]:
         """The ``usage_update`` for a reply, if it has one. A usage τ's documented shape does not
-        hold is logged, and the reply is translated all the same: usage is a report."""
+        hold is logged, and the reply is translated all the same: usage is a report. The cost is
+        the sum of the replies heard since tau-acp attached, and is left out from the first reply
+        of a model without a price on: a partial sum would be a wrong one."""
+        model = self.models.get(self.view.model or "")
+        price = None if model is None else model.price
         try:
-            update = translate.usage_update(node, self._window(self.view.model))
+            reply = translate.reply_usage(node)
         except ValueError as error:
             log(f"no usage_update: {error}")
             return []
-        return [] if update is None else [update]
+        if reply is None:
+            return []
+        if price is None:
+            self._cost = None
+        elif self._cost is not None:
+            self._cost += translate.reply_cost(reply, price)
+        window = None if model is None else model.context_window
+        if window is None:
+            return []
+        return [translate.usage_update(reply, window, self._cost)]
 
     # Questions
 

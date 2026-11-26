@@ -2,8 +2,8 @@
 
 tau-acp lets an editor that speaks the [Agent Client Protocol](https://agentclientprotocol.com)
 (ACP) v1 drive a [τ](https://pypi.org/project/ffwf-tau/) session. The editor spawns `tau-acp`
-and talks to it over stdio. tau-acp starts and drives `tau serve`, and exposes the editor's MCP
-servers to τ as tools.
+and talks to it over stdio. tau-acp starts and drives `tau serve`, and hands it the editor's MCP
+servers, which τ's `mcp` built-in runs.
 
 This document is the contract the code and tests are held to. Where they disagree, fix
 whichever one is wrong. Never paper over the difference.
@@ -27,7 +27,7 @@ whichever one is wrong. Never paper over the difference.
 **Not built, by choice (v1 of tau-acp):**
 - The client's `fs/*` and `terminal/*` methods. The files are local, so τ's own base tools are
   the right tools, and ACP v2 removes these methods anyway.
-- `http`/`sse` MCP servers.
+- `sse` MCP servers (τ does not speak the transport).
 - `audio` prompts.
 - Images in tool results as ACP `image` content blocks. τ 0.18's `Client.image(sha256)` can
   fetch the bytes, so this can be built; a result's images are still a line each,
@@ -47,14 +47,12 @@ behaviour seems to need a τ change, that is a stop-and-ask, not a workaround.
 
 ```
 editor ──stdio (ACP JSON-RPC)──> tau-acp ──Unix socket (τ wire, RemoteClient)──> tau serve (one per ACP session)
-                                  │  ▲                                              │ loads tau_acp/_extension.py via -e PATH
-                                  │  └──────── relay socket (one per session) ──────┘ (MCP tool calls)
-                                  └──stdio (MCP JSON-RPC)──> each editor-requested MCP server
+                                     │                                              │ `mcp` built-in on, TAU_MCP_CONFIG=<file>
+                                     └── writes <private dir>/mcp.json ─────────────┘──stdio / http──> each editor-requested MCP server
 ```
 
 - **Each ACP session is one `tau serve` process, tau-acp's child:**
-  - `python -m tau serve --json [--session ID] -e <path of tau_acp/_extension.py> [user serve
-    args]`, in the foreground (not `-d`), in its own session (`start_new_session`), stdin
+  - `python -m tau serve --json [--session ID] [--set load.mcp=true] [user serve args]`, in the foreground (not `-d`), in its own session (`start_new_session`), stdin
     `/dev/null`, stderr shared with tau-acp's (the editor's log);
   - its `cwd` is the session's `cwd` (a new session) or comes from τ's session record (a loaded
     session);
@@ -80,17 +78,16 @@ editor ──stdio (ACP JSON-RPC)──> tau-acp ──Unix socket (τ wire, Rem
   - **Going away during `session/new` or `session/load`** (stdin closes, a signal) lets the start
     that is under way finish, then stops the serve it started, so none is orphaned.
   - **`session/close` and shutdown always release everything:** if the serve is already gone
-    and the abort fails, that is logged, and the MCP servers and the relay directory are still
-    released; `session/close` then answers `-32603` (the session is closed all the same). Shutdown releases the sessions together, and one session's failure does not
+    and the abort fails, that is logged, and the MCP file is still removed; `session/close` then answers `-32603` (the session is closed all the same). Shutdown releases the sessions together, and one session's failure does not
     skip another's.
   - **Signals:** SIGTERM, SIGINT and SIGHUP (the terminal closed) each start the shutdown. From
     the moment the shutdown starts (a signal, or stdin closing), those three are ignored, so
     a second Ctrl-C can neither cancel the shutdown nor kill tau-acp before it is done. The
     exit status is 0. Children get the default actions back before they exec.
   - **SIGKILL (Linux):** each child is started with `PR_SET_PDEATHSIG` = SIGTERM, so when
-    tau-acp dies without stopping it, the kernel sends the serve (and each MCP server) the
-    SIGTERM tau-acp would have sent. **Elsewhere there is no such tie: a SIGKILLed tau-acp leaves
-    its serves running** (an MCP server, whose stdin then closes, is expected to exit).
+    tau-acp dies without stopping it, the kernel sends the serve the SIGTERM tau-acp would have
+    sent (the serve stops its MCP servers). **Elsewhere there is no such tie: a SIGKILLed tau-acp
+    leaves its serves running.** The `mcp.json` directory is then left behind (it holds no secret).
 - **A session another process serves or holds** (another editor, a TUI) is refused by τ itself:
   the foreground serve fails with τ's `Leased` error ("session ID is in use by another process;
   to work on a copy of it: tau --fork ID"), which tau-acp passes on as `-32603`. tau-acp never
@@ -101,110 +98,52 @@ editor ──stdio (ACP JSON-RPC)──> tau-acp ──Unix socket (τ wire, Rem
 - **Model:** `tau serve` takes the model from τ's config (`default_model`). τ's error passes
   through unchanged when none is set.
 
-### The extension and the relay (MCP tools inside τ)
+### MCP servers (τ's `mcp` built-in)
 
-- **The extension is loaded only when there is something to relay.** With no MCP servers, or
-  servers that list no tools, tau-acp passes neither `-e` nor `TAU_ACP_RELAY`: τ's tool set is
-  then exactly what it is without tau-acp.
-- **The extension is never an entry point.** An installed `tau.extensions` entry point would
-  load into every τ session in the environment. τ loads `tau_acp/_extension.py` only because
-  tau-acp names it with `-e PATH`.
-- **Startup handoff:**
-  - before starting the serve, tau-acp makes a private directory (mode 700, under
-    `$XDG_RUNTIME_DIR` or the temporary directory, with a short name for the socket path limit)
-    holding
-    `tools.json`, the MCP tools it has collected, and `relay.sock`, which tau-acp listens on;
-  - it passes the directory in the environment as `TAU_ACP_RELAY`;
-  - the extension reads `tools.json` **at import**. This is necessary, because τ reads an
-    extension's tools once, when the driver is built.
-- **Failure at import:** if `TAU_ACP_RELAY` is missing or unreadable, the import raises an
-  error that says so. τ then refuses to start, and tau-acp reports that error.
-- **Tool calls:** a call opens one relay connection and sends one JSON line
-  `{"tool": <τ tool name>, "args": <args_raw text>}`. It reads one JSON line back:
-  `{"ok": <text>}` or `{"err": <text>}`.
-  - If τ cancels the call (the cursor is aborted), the connection is closed.
-  - tau-acp then sends MCP `notifications/cancelled` for the request it forwarded.
-- **τ tool names:** `mcp__<server>__<tool>`, with each part reduced to `[A-Za-z0-9_-]`. A name
-  longer than 64 characters, or two tools mapping to one name, makes `session/new` fail with an
-  error that names them.
-- **MCP results:** τ tool results are strings, so `content[]` text blocks are joined with
-  newlines.
-  - A non-text block becomes a line `[<type> content omitted: τ tool results are text]`, so the
-    model sees that something was dropped.
-  - `structuredContent` with no text blocks is sent as its JSON.
-  - `isError: true` becomes `{"err": …}`.
+tau-acp starts no MCP server and carries no MCP code: τ's `mcp` built-in (D24 section 12) starts
+them inside the serve, names their tools `mcp__SERVER__TOOL`, cancels a call at the server on an
+abort, asks permission through `permissions` and says what failed. tau-acp only hands it the
+editor's servers:
 
-### MCP servers (stdio only)
-
-- **When they start:** at `session/new` and `session/load`, before `tau serve` starts.
-  - Each server is exec'd without a shell, using its `command`, `args` and `env` (added to
-    tau-acp's environment), in the session's `cwd`.
-- **Handshake:** the 2025-11-25 `initialize` handshake, then `notifications/initialized`, then
-  `tools/list`, following `nextCursor` until it is exhausted.
-- **Failures:** any failure (spawn, handshake, list, a 60-second timeout of either) ends the ACP
-  request with `-32603` and an error naming the server. Servers already started are stopped.
-  `tools/list` is only sent when the server declared `capabilities.tools`. `env` values never appear in errors or logs.
-- **What a server sends that is wrong:**
-  - A line that is not a JSON object, or is over 64 MiB (it is discarded through its newline),
-    fails every request waiting on that server with `MCP server <name> sent a malformed message
-    (...)`, because it cannot be told which request it answered. The server is *not* given up
-    on: its later requests go through.
-  - A response whose `error` or `result` is not an object, and a tool result whose `content` is
-    not a list of objects, fails that one call with `MCP server <name> returned a malformed
-    result`.
-  - A request from the server is answered `-32601`, except `ping`, which is answered with `{}`.
-  - "MCP server <name> exited" is said only when the process's stream really ended.
-- **Lifetime:** the servers live as long as the ACP session. They are stopped (stdin closed,
-  then SIGTERM, then SIGKILL after a grace period) on session close or bridge exit. Each runs in
-  its own process group. The signals go to the whole group while the server runs; when the
-  stop begins, tau-acp also takes pidfds for the other members of the group (from `/proc`), and
-  those still running get SIGTERM once the server has exited. So what the server started stops
-  with it, also when the server exits as soon as its stdin closes. A server that exited before the
-  stop began (it crashed) is not signalled, and neither is anything it left: its pid and group id
-  may name someone else's processes by then. Processes the server starts while it is being
-  stopped are not in the snapshot. Off Linux there is no `/proc` snapshot.
-- **Server names** must be unique within one request (`-32602`).
-- **`http`/`sse` entries:** these get a `-32602` error ("tau-acp supports stdio MCP servers only"). tau-acp advertises
-  `mcpCapabilities: {http: false, sse: false}`.
-
-### Plan: τ's `mcp` built-in replaces the relay
-
-τ 0.18.0 is getting an `mcp` built-in (D24 section 12), ported from this relay: it starts MCP
-servers inside τ, offers their tools as `mcp__SERVER__TOOL` (the same names), sends
-`notifications/cancelled` on an abort, and runs through `permissions` like any tool. When it is
-in the τ that tau-acp pins, tau-acp stops starting MCP servers itself:
-
-- the editor's `mcpServers` go to the serve, which starts them: the relay, `_extension.py`,
-  `mcp.py` and `relay.py` are deleted, and with them `TAU_ACP_RELAY` and the `-e` of the
-  extension;
-- the serve is started with the built-in on (it is off by default: `--set load.mcp=true`);
-- a server that fails to start fails `session/new` as today: τ's start refuses with every failing
-  server named, and tau-acp passes that error on as `-32603`;
-- the tests keep their cases (names, errors, cancellation, permissions, lifetime, `ping`, a
-  malformed message) and run them against τ's built-in instead of the relay;
-- `http` entries become possible (τ's built-in speaks streamable HTTP): `mcpCapabilities.http`
-  turns true and the `-32602` goes. `sse` stays refused.
-
-**What it needs from τ, not built yet:** the built-in reads servers only from files
-(`$TAU_HOME/mcp.json`, the project's `.mcp.json` and `.tau/mcp.json`). tau-acp must hand τ one
-session's servers without writing into the user's files or the project's, so τ needs a route for
-a client or the command line to give a serve its servers: `tau serve --mcp-config PATH`, or the
-extension's option. Until τ has one, tau-acp keeps its relay. Two differences to watch when
-switching: the editor's `env` values are added to τ's environment for that server in both; and
-the relay's text-only results become τ's images (D30), which ACP can show.
+- **Only when the editor names servers.** With none, tau-acp passes neither `--set load.mcp=true`
+  nor `TAU_MCP_CONFIG`: τ's tool set is what it is without tau-acp (and `mcp` is off by default).
+- **The file:** at `session/new`, `session/load` and `session/resume`, tau-acp writes the
+  `mcpServers` to `mcp.json` (mode 600) in a private directory (mode 700, under
+  `$XDG_RUNTIME_DIR` or the temporary directory), in Claude Code's `.mcp.json` format:
+  `{"mcpServers": {NAME: {command, args, env}}}` for stdio and
+  `{NAME: {"type": "http", url, headers}}` for http. The directory is removed when the session is
+  released (close, shutdown, a failed start).
+- **The serve** gets `TAU_MCP_CONFIG=<file>` (after a path τ was already given in tau-acp's
+  environment, so ours wins a name) and `--set load.mcp=true`. τ's own files (`$TAU_HOME/mcp.json`,
+  the project's) still apply: the editor's file is nearest of all.
+- **Secrets are not in the file.** Every `env` and `headers` value goes to the serve's environment
+  as `TAU_ACP_MCP_<n>` and the file says `${TAU_ACP_MCP_<n>}`, which τ replaces when it starts the
+  server (a stdio server gets τ's minimal environment plus the names in its `env`). A command,
+  argument or URL containing `${` is passed the same way, because τ expands `${VAR}` in them and
+  has no escape. Values are never logged or put in an error; `repr` of the servers omits them.
+- **What is refused (`-32602`):** a name τ cannot use (ASCII letters, digits, `_`, `-`, no `__`),
+  two servers with one name, `sse`, an unknown `type`, malformed fields.
+- **Failures are τ's, and are not `session/new` errors:** a server that cannot start is skipped,
+  and τ says so with an error notice (which reaches the editor like any notice) while the session
+  and the other servers work. A server that exits mid-session answers its tool calls with an error.
+- **Results:** τ's. Images a model that takes images may see come through τ's image rule; for
+  the others τ leaves a line saying why.
+- `mcpCapabilities` is `{http: true, sse: false}`.
+- **Session `load`/`resume` of a held session** with different `mcpServers` (compared as parsed)
+  is refused: close it first.
 
 ## ACP methods
 
 | method | phase | behaviour |
 |---|---|---|
-| `initialize` | A1 | keeps the editor's `clientCapabilities` (`elicitation.form`, `session.notices`); answers `protocolVersion: 1` (it echoes 1; for any other version it still answers 1), `agentCapabilities {loadSession: true, promptCapabilities {image: true, audio: false, embeddedContext: true}, mcpCapabilities {http: false, sse: false}, sessionCapabilities {list: {}, resume: {}, close: {}}}`, `authMethods: []` and `agentInfo {name: "tau-acp", version}`. |
-| `session/new` | A1 (MCP in A2) | starts the MCP servers, then the serve; connects; reads the snapshot until `Labels`, keeping its `Commands`. Uses the lowest open cursor (a new session has cursor 0), calls `watch([cursor])` and sends `available_commands_update` (from the `Commands` event; see "Commands"). Returns `sessionId` = τ's session id, and `configOptions`. |
+| `initialize` | A1 | keeps the editor's `clientCapabilities` (`elicitation.form`, `session.notices`); answers `protocolVersion: 1` (it echoes 1; for any other version it still answers 1), `agentCapabilities {loadSession: true, promptCapabilities {image: true, audio: false, embeddedContext: true}, mcpCapabilities {http: true, sse: false}, sessionCapabilities {list: {}, resume: {}, close: {}}}`, `authMethods: []` and `agentInfo {name: "tau-acp", version}`. |
+| `session/new` | A1 (MCP in A2) | writes the MCP servers' file, then starts the serve; connects; reads the snapshot until `Labels`, keeping its `Commands`. Uses the lowest open cursor (a new session has cursor 0), calls `watch([cursor])` and sends `available_commands_update` (from the `Commands` event; see "Commands"). Returns `sessionId` = τ's session id, and `configOptions`. |
 | `session/prompt` | A1 | see "A turn" |
 | `session/cancel` | A1 | `abort(cursor)`; the pending prompt answers `cancelled` |
 | `session/load` | A1 | starts the serve with `--session ID`, then replays the history ("Replay") before answering. An unknown id gets `-32002`, and so does anything but a session's full id: τ's `--session` also takes an id prefix or a name, but then the serve's session is not the key the editor used. The id is resolved with `tau.find_session` before anything starts, and anything but an exact id is answered `-32002` with `data.sessionId` (naming the session τ would have opened, if any). The record's session is checked again once the serve is up. A `cwd` that differs from τ's record gets `-32602` (checked once the serve is up, because the record is only known then; a serve started for the check is stopped). A session this connection already holds is replayed, not restarted, if its `mcpServers` are the same (name, command, args, env); if they differ the answer is `-32602` ("session X is already open with different MCP servers; close it first"), because keeping the old tools silently would be wrong. A held session whose serve died is released and started again. Results carry `configOptions`. |
 | `session/list` | A3 | `tau.list_sessions($TAU_HOME/sessions, cwd=…)`. Each session is `{sessionId, cwd, title?, updatedAt}`: `title` is τ's name, else the first message cut to one line of at most 80 characters, else omitted; `updatedAt` is the log's modification time, ISO 8601 UTC. `cwd` (when given) must be an absolute directory and filters exactly. No paging: no `nextCursor`, and any `cursor` that is not null gets `-32602` ("tau-acp does not page session/list"). A directory that is not a readable session (τ gives it an `error`) is left out, because ACP requires a `cwd` and the editor could not load it; each one is logged to stderr, so it is never silent. τ has no public function for `TAU_HOME`, so tau-acp reads `$TAU_HOME` (a leading `~` is `$HOME`, relative is an error), else `~/.tau`, as τ documents. |
 | `session/resume` | A3 | the same as load, without the replay. It still sends `available_commands_update` and returns `configOptions`. |
-| `session/close` | A3 | cancels the prompt in flight (which answers `cancelled`), then stops the serve, the MCP servers and the relay directory. `{}`; `{}` too for an unknown or already closed session. If the serve was already gone (found dead, or its process had exited) or dies during the close, everything is released all the same, and the answer is `-32603` naming why, "(the session is closed)", with `data {sessionId}`: what ran in the serve was lost. |
+| `session/close` | A3 | cancels the prompt in flight (which answers `cancelled`), then stops the serve (and with it the MCP servers) and removes the MCP file. `{}`; `{}` too for an unknown or already closed session. If the serve was already gone (found dead, or its process had exited) or dies during the close, everything is released all the same, and the answer is `-32603` naming why, "(the session is closed)", with `data {sessionId}`: what ran in the serve was lost. |
 | `session/set_config_option` | A3 | the one option, `model`: a `select`, `category: "model"`, `currentValue` = `CursorView.model`, options from `complete(cursor, "model", "")` (each `value` and `name` is a completion's `value`, τ's model name; if the current model is not among them it is added first, since it is a real value). An unknown `configId`, a non-select `type`, or a value that is not an option gets `-32602`. Otherwise τ's `model` command runs (as a task while events are read) and the answer is the full `configOptions`. A model change that comes from τ's side (a `/model` in a prompt) sends `config_option_update` with the full set; one the editor asked for does not (the answer carries it). If τ names no model (`CursorView.model` is `None`), `configOptions` is left out of the results and the option is not offered. |
 
 - Unknown methods get `-32601`. Unknown notifications are ignored. Any request before
@@ -288,7 +227,7 @@ the relay's text-only results become τ's images (D30), which ACP can show.
 | `Live(TextDelta)` | `agent_message_chunk` (text) |
 | `Live(ThinkingDelta)` | `agent_thought_chunk` |
 | `Commands(forms)` | `available_commands_update`, once the editor knows the session and whenever the list differs from the last one sent (see "Commands") |
-| `Appended` Assistant node | the node's text (its text parts joined) not already streamed goes as `agent_message_chunk` (thinking the same way, as `agent_thought_chunk`, without the visible line): if the streamed text is a prefix, only the rest is sent; if not, the final text is sent with a visible `[tau-acp: the streamed text was incomplete; the final text follows]` line in front. Each `Part.Call` → `tool_call`. Then, if the reply's `meta.usage` has `input` and `output` and the model's config has a `context_window`, a `usage_update` (see "Usage"). |
+| `Appended` Assistant node | the node's text (its text parts joined) not already streamed goes as `agent_message_chunk` (thinking the same way, as `agent_thought_chunk`, without the visible line): if the streamed text is a prefix, only the rest is sent; if not, the final text is sent with a visible `[tau-acp: the streamed text was incomplete; the final text follows]` line in front. Each `Part.Call` → `tool_call`. Then, if the reply's `meta.usage` has `input` and `output` and the model's `models()` entry has a `context_window`, a `usage_update` (see "Usage"). |
 | `Appended` User node from another author (a hook, an extension) | `user_message_chunk` for its text (left out when empty), then one for each image, as an `image` block (bytes from `Client.image`) |
 | `Appended` Results node | `tool_call_update`, status `completed` (`Ok`) or `failed` (`Err`, `Interrupted`), with the text as `content`, and `rawOutput`. An `Ok` with images (τ's protocol 2) adds a line per image after its text, `[image WxH mime]`, as τ's TUI shows it: τ's wire carries an image's reference (mime, sha256, size), not its bytes, so it cannot be an ACP `image` block. |
 | `Live(ToolProgress)` | `tool_call_update`, status `in_progress`, with the **last 65,536 characters** of the output so far as `content`. (A running call's output can grow without bound; resending all of it for every chunk would be quadratic. The complete output is in the final `completed` update.) |
@@ -356,17 +295,23 @@ is text for the model, as any unknown `/word`. (The same holds for `/resume` and
 
 ### Usage
 
-After a reply that reported `meta.usage` (τ's normalized `input` and `output` counts), tau-acp
-sends ACP's `usage_update`: `used` = `input + output` of that reply (the prompt τ sent and what
-came back: the context now, as τ's own `ctx %` is figured), `size` = the model's `context_window`.
-`cost` is not sent.
+After a reply that reported `meta.usage` (τ's normalized counts), tau-acp sends ACP's
+`usage_update`: `used` = `input + output` of that reply (the prompt τ sent and what came back:
+the context now, as τ's own `ctx %` is figured), `size` = the model's `context_window`.
 
-τ's wire does not carry a model's `context_window`: it is in τ's config. tau-acp reads the
-config files with `tau.load_config(cwd, environ, ask=None)` once per session, as the serve does
-(without the serve's `--set` overrides). No `context_window` for the model, or a config that
-cannot be read from there (an untrusted project, an invalid file; logged once), means no
-`usage_update`: `size` is required and unknown. A reply with no `usage`, or one that is not the
-documented shape, sends nothing (the latter is logged).
+A model's window and price are not on a reply: they are in τ's catalog, which `Client.models()`
+(D32 section 8) returns. tau-acp calls it once when it connects and again on each `Commands`
+event (τ sends one when what `models()` would answer changed), and picks the entry whose `name` is
+`CursorView.model`. tau-acp reads none of τ's config files. No entry, or a `context_window` of
+`null`, means no `usage_update` (`size` is required and unknown). A reply with no `usage`, or one
+that is not the documented shape, sends nothing (the latter is logged).
+
+`cost` is the sum, in USD, of the replies tau-acp has heard since it attached, each priced as
+τ's `/usage` prices it (`input`, `cache_read`, `cache_write`, `cache_write_1h` and `output`, per
+million tokens, from the `price` strings parsed as `Decimal`). A model whose `price` is `null`
+(no `usage` extension, or no price configured) has no cost: from its first reply on, `cost` is
+left out of the session's updates, because a partial total would be a wrong one. Replies from
+before tau-acp attached (a loaded session) are not counted.
 
 ### Replay (`session/load`)
 
@@ -391,15 +336,15 @@ The response comes only after the last notification.
   - the session is marked dead, and later requests on it (`session/prompt`,
     `session/set_config_option`) get the same error;
   - `session/load` or `session/resume` releases the dead entry and starts the serve again (with
-    the request's `mcpServers`); `session/close` releases it. Until then its MCP servers and
-    relay directory stay, like any session's.
+    the request's `mcpServers`); `session/close` releases it. Until then its MCP file stays,
+    like any session's.
   - A serve told to stop (SIGTERM) first aborts its cursor, so a turn can end `Aborted` when
     the editor did not cancel. Nothing else is attached, so tau-acp waits up to 2 seconds
     for the serve to exit: if it does, that is the error above, and if not it is `-32603`
     ("tau serve aborted the turn … on its own"). A cancel is `cancelled` only after
     `session/cancel` or `session/close`.
-- **An MCP server dies mid-session:** its tools answer `{"err": "MCP server <name> exited"}`.
-  τ records an `Err` result, and the model sees it. Nothing is restarted behind the user's back.
+- **An MCP server dies mid-session:** τ reports it and its tools answer an error, which τ
+  records as an `Err` result the model sees. Nothing is restarted behind the user's back.
 - **The editor closes stdin, or sends SIGTERM, SIGINT or SIGHUP:** every session is closed as
   for `session/close`, then tau-acp exits 0. Further signals are ignored until it has (see
   "Signals" above).
@@ -428,14 +373,14 @@ The response comes only after the last notification.
   - the CLI (`tau-acp [-- serve args]`);
   - session teardown on EOF.
 - **A2 — MCP:**
-  - the stdio MCP client and server lifetime;
-  - the relay and `_extension.py`;
-  - tool naming, result conversion, cancellation;
-  - `-32602` for http/sse.
+  - the editor's servers as a `.mcp.json` file for τ's `mcp` built-in (the relay this phase
+    first built was replaced by it in 0.18);
+  - tool naming, results, cancellation and lifetime, which are τ's;
+  - `-32602` for what τ cannot use.
 - **A3 — the rest of the stable methods:** `session/list`, `session/resume`, `session/close`,
   the model config option, and failure handling (serve death; MCP death was done in A2).
 - **A4 — τ 0.18 (protocol 3), release candidate 0.1.0:**
   - user images both ways (image prompt blocks, `user_message_chunk` image blocks in replay);
   - `Commands` instead of `commands()`; attributed notices; `Completion` items;
   - questions through `elicitation/create`; `usage_update`;
-  - release prep (`publish.yml`); the `mcp` built-in switch-over is planned above, not done.
+  - release prep (`publish.yml`); `models()` for the window and price; the `mcp` built-in in place of the relay.

@@ -7,8 +7,9 @@ import os
 import signal
 from pathlib import Path
 
-from tau import RemoteClient
+from tau import Commands, CursorView, ModelInfo, RemoteClient
 
+from tau_acp.follower import Editor, Follower
 from tests.harness import SCRIPTED, Raw, agent, gone, scripted, text, until
 
 STUBBORN = str(Path(__file__).with_name("stubborn.py"))
@@ -215,3 +216,35 @@ async def test_a_cancel_while_the_line_is_being_read_runs_no_command(env):
     finally:
         await raw.stop()
         env.kill_serves()
+
+
+class ModelsClient:
+    """Only what the follower calls on a ``Commands``: τ's ``models()``, each time a different
+    catalog."""
+
+    id = "tau-acp"
+
+    def __init__(self) -> None:
+        self.catalogs = [[model("a", 1000)], [model("a", 2000)]]
+
+    async def models(self):
+        return tuple(self.catalogs.pop(0))
+
+
+def model(name: str, window: int) -> ModelInfo:
+    return ModelInfo(name, "mock", window, None, None, None, True)
+
+
+@scripted
+async def test_models_are_read_again_on_each_commands():
+    async def nothing(*_args):
+        return None
+
+    view = CursorView(0, 1, False, False, (), (), None, None, "a", ())
+    follower = Follower(
+        ModelsClient(), 0, view, Editor("/", nothing, nothing, nothing, None, False)
+    )
+    await follower.load_models()
+    assert follower.models["a"].context_window == 1000
+    await follower.hear(Commands(()))
+    assert follower.models["a"].context_window == 2000

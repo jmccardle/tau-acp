@@ -4,6 +4,7 @@ import base64
 import json
 import struct
 import zlib
+from decimal import Decimal
 
 import pytest
 from tau import (
@@ -13,6 +14,7 @@ from tau import (
     Ending,
     Form,
     Image,
+    ModelPrice,
     Notice,
     OpenQuestion,
     Outcome,
@@ -451,23 +453,39 @@ def reply(meta):
 
 def test_usage_update_is_the_replys_prompt_and_output_in_the_context_window():
     node = reply(json.dumps({"usage": {"input": 100, "output": 20, "cached": 50}}))
-    assert translate.usage_update(node, 8000) == {
+    usage = translate.reply_usage(node)
+    assert usage == {"input": 100, "output": 20, "cached": 50}
+    assert translate.usage_update(usage, 8000, None) == {
         "sessionUpdate": "usage_update",
         "used": 120,
         "size": 8000,
     }
+    assert translate.usage_update(usage, 8000, Decimal("0.5"))["cost"] == {
+        "amount": 0.5,
+        "currency": "USD",
+    }
 
 
-def test_no_usage_update_without_usage_or_a_window():
-    usage = json.dumps({"usage": {"input": 1, "output": 1}})
-    assert translate.usage_update(reply(None), 8000) is None
-    assert translate.usage_update(reply(json.dumps({"id": "x"})), 8000) is None
-    assert translate.usage_update(reply(usage), None) is None
+def test_no_usage_without_usage():
+    assert translate.reply_usage(reply(None)) is None
+    assert translate.reply_usage(reply(json.dumps({"id": "x"}))) is None
 
 
-def test_a_usage_without_counts_is_an_error():
-    with pytest.raises(ValueError, match="input and output"):
-        translate.usage_update(reply(json.dumps({"usage": {"input": "many"}})), 8000)
+@pytest.mark.parametrize(
+    "usage", [{"input": "many"}, {"output": 1}, {"input": 1, "output": 1, "cached": -1}]
+)
+def test_a_usage_without_counts_is_an_error(usage):
+    with pytest.raises(ValueError, match=r"meta\.usage"):
+        translate.reply_usage(reply(json.dumps({"usage": usage})))
+
+
+def test_a_reply_costs_what_taus_usage_says():
+    price = ModelPrice("3", "15", "0.3", "3.75", "6")
+    usage = {"input": 1000, "output": 100, "cached": 400, "written": 300, "written_1h": 100}
+    # 300 fresh at 3, 400 read at 0.3, 200 written at 3.75, 100 written for an hour at 6, 100 out
+    expected = (300 * 3 + 400 * Decimal("0.3") + 200 * Decimal("3.75") + 100 * 6 + 100 * 15) / 10**6
+    assert translate.reply_cost(usage, price) == expected
+    assert translate.reply_cost({"input": 10, "output": 0}, price) == Decimal("0.00003")
 
 
 @pytest.mark.parametrize(

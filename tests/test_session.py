@@ -28,7 +28,7 @@ async def test_initialize_shape(env):
             "audio": False,
             "embeddedContext": True,
         }
-        assert caps["mcpCapabilities"]["http"] is False
+        assert caps["mcpCapabilities"]["http"] is True
         assert caps["mcpCapabilities"]["sse"] is False
 
 

@@ -37,7 +37,7 @@ async def test_initialize_on_the_wire(env):
             "audio": False,
             "embeddedContext": True,
         }
-        assert caps["mcpCapabilities"] == {"http": False, "sse": False}
+        assert caps["mcpCapabilities"] == {"http": True, "sse": False}
         assert caps["sessionCapabilities"] == {"list": {}, "resume": {}, "close": {}}
     finally:
         await agent.stop()

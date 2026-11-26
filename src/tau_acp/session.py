@@ -2,31 +2,24 @@
 
 import asyncio
 import contextlib
-import os
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from tau import (
     Client,
     Commands,
-    ConfigError,
     CursorGone,
     CursorView,
     ImageInput,
     Labels,
-    ModelCatalog,
     RemoteClient,
-    TrustError,
-    load_config,
 )
 
 from tau_acp import translate
 from tau_acp.follower import Editor, Follower
 from tau_acp.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, Connection, Params, RpcError, log
-from tau_acp.mcp import McpSpec
-from tau_acp.relay import Relay
+from tau_acp.mcp import McpFile, McpServers
 from tau_acp.serve import Serve
 
 CLIENT_ID = "tau-acp"
@@ -58,12 +51,11 @@ class Session:
         self._conn = conn
         self._client = client
         self._cursor = view.cursor
-        self._catalog: ModelCatalog | None = None  # read once, for the context window
         self._follower = Follower(client, view.cursor, view, self._editor(features))
         self._announce = True  # whether a model change heard is sent to the editor
         self._running = False  # a prompt or command is running
-        self.relay: Relay | None = None  # set by the agent, which stops it
-        self.servers: dict[str, McpSpec] = {}  # the MCP servers it was opened with
+        self.mcp_file: McpFile | None = None  # set by the agent, which removes it
+        self.servers = McpServers()  # the MCP servers it was opened with
         self._dead: str | None = None
         self._idle = asyncio.Event()  # set while no prompt or command is running
         self._idle.set()
@@ -82,6 +74,11 @@ class Session:
             await client.close()
             raise
         session = cls(conn, serve, client, views[cursor], features)
+        try:
+            await session._follower.load_models()
+        except BaseException:
+            await client.close()
+            raise
         if forms is not None:
             session._follower.hear_commands(forms)
         session._follower.start()
@@ -137,23 +134,6 @@ class Session:
         """Send an ``elicitation/create`` and return its result."""
         return await self._conn.request("elicitation/create", {"sessionId": self.id, **params})
 
-    def _context_window(self, model: str | None) -> int | None:
-        """The ``context_window`` of τ's config for ``model``, which is not on τ's wire: read from
-        the config files, as the serve reads them (not its ``--set`` overrides). None when the
-        model sets none, or the config cannot be read here (said once, in the log)."""
-        if model is None:
-            return None
-        if self._catalog is None:
-            try:
-                self._catalog = load_config(Path(self.cwd), os.environ, ask=None).catalog
-            except (ConfigError, TrustError) as error:
-                log(f"session {self.id}: no usage_update, τ's config cannot be read here: {error}")
-                self._catalog = ModelCatalog({}, None, ())
-        try:
-            return self._catalog.resolve(model).context_window
-        except ConfigError:
-            return None
-
     def _editor(self, features: EditorFeatures) -> Editor:
         async def model_changed(model: str | None) -> None:
             if self._announce and model is not None:
@@ -167,7 +147,6 @@ class Session:
             model_changed,
             self.elicit if features.elicitation else None,
             features.notices,
-            self._context_window,
         )
 
     async def config_options(self, model: str | None = None) -> list[dict[str, Any]]:

@@ -19,15 +19,14 @@ from tau_acp.jsonrpc import (
     RpcError,
     log,
 )
-from tau_acp.mcp import McpSpec, parse_servers
-from tau_acp.relay import Relay
+from tau_acp.mcp import McpFile, McpServers, parse_servers
 from tau_acp.session import EditorFeatures, Session
 
 PROTOCOL_VERSION = 1
 CAPABILITIES = {
     "loadSession": True,
     "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
-    "mcpCapabilities": {"http": False, "sse": False},
+    "mcpCapabilities": {"http": True, "sse": False},
     "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
 }
 
@@ -107,7 +106,7 @@ class Agent:
     async def _reopen(self, params: Params, *, replay: bool) -> Reply:
         """``session/load`` and ``session/resume``: they differ only in the replay."""
         cwd = _cwd(params)
-        servers = {spec.name: spec for spec in parse_servers(params.get("mcpServers"))}
+        servers = parse_servers(params.get("mcpServers"))
         wanted = _string(params, "sessionId")
         held = self._sessions.get(wanted)
         if held is not None and held.dead is not None:
@@ -125,7 +124,7 @@ class Agent:
                     await held.replay()
             return Reply(await _opened(held, {}), held.announce_commands)
         await _exact(wanted)
-        session = await self._start(cwd, wanted, list(servers.values()))
+        session = await self._start(cwd, wanted, servers)
         try:
             await self._check_cwd(session, wanted, cwd)
             if replay:
@@ -213,26 +212,27 @@ class Agent:
             raise RpcError(INTERNAL_ERROR, session.dead)
         return session
 
-    async def _start(self, cwd: Path, wanted: str | None, servers: list[McpSpec]) -> Session:
-        """Start the MCP servers, then the serve for a new session (or session ``wanted``), and
-        attach to it. Nothing is left running when this raises. The session is not held yet."""
-        relay = await Relay.start(servers, cwd) if servers else None
+    async def _start(self, cwd: Path, wanted: str | None, servers: McpServers) -> Session:
+        """Write the MCP servers' file, then start the serve for a new session (or session
+        ``wanted``) with it, and attach to it. Nothing is left running or written when this
+        raises. The session is not held yet."""
+        file = McpFile.write(servers) if servers else None
         try:
-            session = await self._start_serve(cwd, wanted, relay)
+            session = await self._start_serve(cwd, wanted, file)
         except BaseException:
-            if relay is not None:
-                await relay.stop()
+            if file is not None:
+                file.remove()
             raise
-        session.relay = relay
-        session.servers = {spec.name: spec for spec in servers}
+        session.mcp_file = file
+        session.servers = servers
         return session
 
-    async def _start_serve(self, cwd: Path, wanted: str | None, relay: Relay | None) -> Session:
-        # The extension is loaded only when there are MCP tools: with none, τ's tool set is
+    async def _start_serve(self, cwd: Path, wanted: str | None, file: McpFile | None) -> Session:
+        # τ's mcp extension is on only when the editor named servers: with none, τ's tool set is
         # exactly what it is without tau-acp.
         args, environ = self._serve_args, None
-        if relay is not None and relay.has_tools:
-            args, environ = [*relay.serve_args, *args], relay.environ
+        if file is not None:
+            args, environ = [*file.serve_args, *args], file.environ
         try:
             running = await serve.start(cwd, args, wanted, environ)
         except serve.ServeError as error:
@@ -248,14 +248,14 @@ class Agent:
             raise
 
     async def _release(self, session: Session) -> None:
-        """Disconnect, stop the serve, then the MCP servers and the relay directory. Each step is
-        tried whatever the others did; a failure is logged."""
+        """Disconnect, stop the serve (which stops the MCP servers), then remove the MCP file.
+        Each step is tried whatever the others did; a failure is logged."""
         try:
             await session.close()
             await _stop(session.serve)
         finally:
-            if session.relay is not None:
-                await session.relay.stop()
+            if session.mcp_file is not None:
+                session.mcp_file.remove()
 
 
 def _features(capabilities: Any) -> EditorFeatures:

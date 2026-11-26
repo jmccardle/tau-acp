@@ -7,6 +7,7 @@ import json
 import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from decimal import Decimal
 from typing import Any
 
 from tau import (
@@ -16,6 +17,7 @@ from tau import (
     Ending,
     Form,
     ImageInput,
+    ModelPrice,
     Node,
     Notice,
     OpenQuestion,
@@ -345,23 +347,66 @@ def notice_update(notice: Notice, *, native: bool) -> Update:
 # Usage
 
 
-def usage_update(node: Node, window: int | None) -> Update | None:
-    """ACP's ``usage_update`` for an Assistant node: ``used`` is the reply's prompt and output
-    tokens (τ's own ``ctx`` rule), ``size`` the model's ``context_window``. None when the reply
-    reported no usage or the model has no context window: ``size`` is required, and unknown.
-    ``ValueError`` when ``meta.usage`` is not the shape τ documents."""
+Usage = dict[str, int]
+"""A reply's ``meta.usage``: the counts that are there, ``input`` and ``output`` always."""
+
+_COUNTS = ("input", "output", "cached", "written", "written_1h")
+
+
+def reply_usage(node: Node) -> Usage | None:
+    """The ``meta.usage`` of an Assistant node, None when the reply reported none (an aborted
+    one, say). ``ValueError`` when it is not the shape τ documents (CV-02): ``input`` and
+    ``output`` counts, and ``cached``, ``written`` and ``written_1h`` counts when they are there."""
     body = node.body
     assert isinstance(body, Body.Assistant)
-    if body.meta is None or window is None:
+    if body.meta is None:
         return None
     meta = json.loads(body.meta)
     usage = meta.get("usage") if isinstance(meta, dict) else None
     if usage is None:
         return None
-    counts = [usage.get(key) if isinstance(usage, dict) else None for key in ("input", "output")]
-    if not all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in counts):
+    counts = {key: usage.get(key) if isinstance(usage, dict) else None for key in _COUNTS}
+    found = {key: count for key, count in counts.items() if count is not None}
+    if not all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in found.values()):
+        raise ValueError(f"node {node.id}: meta.usage has a count that is not one: {usage!r}")
+    if "input" not in found or "output" not in found:
         raise ValueError(f"node {node.id}: meta.usage has no input and output counts: {usage!r}")
-    return {"sessionUpdate": "usage_update", "used": sum(counts), "size": window}
+    return found
+
+
+def reply_cost(usage: Usage, price: ModelPrice) -> Decimal:
+    """USD for a reply, as τ's ``/usage`` prices it: the prompt tokens neither read from nor
+    written to the cache at ``input``, reads at ``cache_read``, writes at ``cache_write`` (those
+    kept for an hour at ``cache_write_1h``) and the reply at ``output``. The prices are τ's
+    exact decimal text, per million tokens."""
+    cached, written, hour = (
+        usage.get("cached", 0),
+        usage.get("written", 0),
+        usage.get("written_1h", 0),
+    )
+    fresh = usage["input"] - cached - written
+    total = (
+        fresh * Decimal(price.input)
+        + cached * Decimal(price.cache_read)
+        + (written - hour) * Decimal(price.cache_write)
+        + hour * Decimal(price.cache_write_1h)
+        + usage["output"] * Decimal(price.output)
+    )
+    return total / 1_000_000
+
+
+def usage_update(usage: Usage, window: int, cost: Decimal | None) -> Update:
+    """ACP's ``usage_update`` for a reply: ``used`` is its prompt and output tokens (τ's own
+    ``ctx`` rule), ``size`` the model's ``context_window``, and ``cost`` the session's so far in
+    USD when it is known."""
+    update: Update = {
+        "sessionUpdate": "usage_update",
+        "used": usage["input"] + usage["output"],
+        "size": window,
+    }
+    if cost is not None:
+        update["cost"] = {"amount": float(cost), "currency": "USD"}
+    return update
 
 
 # Questions

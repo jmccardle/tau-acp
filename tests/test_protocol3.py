@@ -9,6 +9,8 @@ import struct
 import zlib
 from pathlib import Path
 
+import pytest
+
 from tests.harness import Raw, scripted
 
 ASKING = str(Path(__file__).with_name("asking.py"))
@@ -334,6 +336,67 @@ async def test_usage_update_follows_a_reply_when_the_model_has_a_context_window(
         assert usage["used"] > 0
         kinds = [u["sessionUpdate"] for u in updates(seen)]
         assert kinds.index("usage_update") > kinds.index("agent_message_chunk")
+    finally:
+        await agent.stop()
+
+
+def configure_models(env, **fields):
+    """The mock models ``m`` and ``m2`` with ``fields`` set on ``m`` only."""
+    env.configure()
+    config = json.loads((env.home / "config.json").read_text())
+    config["models"]["m"].update(fields)
+    (env.home / "config.json").write_text(json.dumps(config))
+
+
+PRICE = {"price": {"input": 1000, "output": 1000, "cache_read": 0, "cache_write": 0}}
+
+
+@scripted
+async def test_usage_update_has_the_cost_of_the_replies_so_far_from_taus_price(env):
+    # 1000 USD per million tokens either way: a reply of N tokens costs N / 1000, exactly
+    configure_models(env, context_window=100000, usage=PRICE)
+    agent, session = await start(env, {})
+    try:
+        costs = []
+        for _ in range(2):
+            seen, _ = await prompt(agent, session, {"type": "text", "text": "hello world"})
+            (usage,) = updates(seen, "usage_update")
+            costs.append((usage["used"], usage["cost"]))
+        (used1, cost1), (used2, cost2) = costs
+        assert cost1 == {"amount": used1 / 1000, "currency": "USD"}
+        assert cost2["amount"] == pytest.approx((used1 + used2) / 1000)
+        assert cost2["currency"] == "USD"
+    finally:
+        await agent.stop()
+
+
+@scripted
+async def test_no_cost_without_a_price_and_none_invented(env):
+    configure_models(env, context_window=100000)
+    agent, session = await start(env, {})
+    try:
+        seen, _ = await prompt(agent, session, {"type": "text", "text": "hello"})
+        (usage,) = updates(seen, "usage_update")
+        assert usage["size"] == 100000
+        assert "cost" not in usage
+    finally:
+        await agent.stop()
+
+
+@scripted
+async def test_a_reply_of_a_model_without_a_price_ends_the_cost(env):
+    configure_models(env, context_window=100000, usage=PRICE)
+    agent, session = await start(env, {})
+    try:
+        seen, _ = await prompt(agent, session, {"type": "text", "text": "hi"})
+        assert "cost" in updates(seen, "usage_update")[0]
+        _, reply = await agent.request(
+            "session/set_config_option",
+            {"sessionId": session, "configId": "model", "type": "select", "value": "m2"},
+        )
+        assert "error" not in reply, reply
+        seen, _ = await prompt(agent, session, {"type": "text", "text": "hi"})
+        assert updates(seen, "usage_update") == []  # m2 has no window either
     finally:
         await agent.stop()
 

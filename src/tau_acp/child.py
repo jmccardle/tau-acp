@@ -1,4 +1,4 @@
-"""The processes tau-acp starts (each ``tau serve``, each MCP server), and how they are signalled.
+"""The processes tau-acp starts (each ``tau serve``), and how they are signalled.
 
 A pid is only safe to signal while the process has not been reaped: after that, the number can
 name another process. asyncio reaps a child as soon as it exits, so a ``returncode`` checked
@@ -18,7 +18,6 @@ import select
 import signal
 import sys
 from collections.abc import Callable
-from pathlib import Path
 
 _PR_SET_PDEATHSIG = 1
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)  # SIGHUP: the terminal closed
@@ -85,54 +84,8 @@ class Child:
         elif self.running():
             self.process.send_signal(number)
 
-    def send_group(self, number: signal.Signals) -> None:
-        """Send ``number`` to its process group (it leads one: ``start_new_session``), unless it
-        has exited: once it has, the group id could name someone else's group."""
-        if self.running():
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(self.pid, number)
-
-    def group(self) -> list[int]:
-        """Pidfds for the other processes in its group now, for ``signal_all`` once it has
-        exited. Empty where there is no ``/proc`` or no pidfd, or once it has exited."""
-        if not self.running() or not hasattr(os, "pidfd_open"):
-            return []
-        fds = []
-        for pid in _group_members(self.pid):
-            with contextlib.suppress(OSError):  # gone since the listing
-                fds.append(os.pidfd_open(pid))
-        if self.running():  # it ran throughout: each pid had our group id, so each is ours
-            return fds
-        close_all(fds)
-        return []
-
     def close(self) -> None:
         """Release the pidfd."""
         if self._fd is not None:
             os.close(self._fd)
             self._fd = None
-
-
-def signal_all(fds: list[int], number: signal.Signals) -> None:
-    """Send ``number`` to each process of a ``Child.group`` that is still running."""
-    for fd in fds:
-        with contextlib.suppress(ProcessLookupError):
-            signal.pidfd_send_signal(fd, number)
-
-
-def close_all(fds: list[int]) -> None:
-    """Release the pidfds of a ``Child.group``."""
-    for fd in fds:
-        os.close(fd)
-
-
-def _group_members(pgid: int) -> list[int]:
-    """The pids whose process group is ``pgid``, other than ``pgid`` itself, from ``/proc``."""
-    members = []
-    for stat in Path("/proc").glob("[0-9]*/stat"):
-        with contextlib.suppress(OSError, ValueError, IndexError):
-            fields = stat.read_text().rsplit(")", 1)[1].split()  # after "pid (comm)"
-            pid = int(stat.parent.name)
-            if pid != pgid and int(fields[2]) == pgid:
-                members.append(pid)
-    return members
