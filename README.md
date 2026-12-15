@@ -8,7 +8,7 @@ translates between the two. [DESIGN.md](DESIGN.md) is the contract.
 Everything runs on one machine: tau-acp, the `tau serve` processes it starts, and the files
 being edited.
 
-## Status: 0.1.0 release candidate, for τ 0.19 (wire protocol 4)
+## Status: 0.2.0, for τ 0.19 (wire protocol 4)
 
 Works now:
 
@@ -61,7 +61,7 @@ Limits, by decision:
 ## Setup
 
 ```bash
-pip install ffwf-tau-acp        # brings ffwf-tau 0.18 (protocol 3)
+pip install ffwf-tau-acp        # brings ffwf-tau 0.19 (protocol 4)
 ```
 
 τ needs a model: set `default_model` in its config (`$TAU_HOME/config.json`, default
