@@ -14,7 +14,8 @@ whichever one is wrong. Never paper over the difference.
 - ACP v1 (`protocolVersion: 1`, stable schema) on the agent side, over stdio.
 - One local τ: tau-acp, `tau serve` and the files being edited are all on one machine.
 - `tau serve` uses its Unix socket only.
-- τ 0.18 (`ffwf-tau>=0.18,<0.19`): wire protocol 3, which must match τ's exactly.
+- τ 0.19: wire protocol 4, which must match τ's exactly, so the `ffwf-tau` dependency names one
+  τ minor series.
 - A session that tau-acp starts has exactly one consumer: tau-acp.
 
 **Out of scope, by decision:**
@@ -29,8 +30,8 @@ whichever one is wrong. Never paper over the difference.
   the right tools, and ACP v2 removes these methods anyway.
 - `sse` MCP servers (τ does not speak the transport).
 - `audio` prompts.
-- Images in tool results as ACP `image` content blocks. τ 0.18's `Client.image(sha256)` can
-  fetch the bytes, so this can be built; a result's images are still a line each,
+- Images in tool results as ACP `image` content blocks. τ's `Client.image(sha256)` (since 0.18)
+  can fetch the bytes, so this can be built; a result's images are still a line each,
   `[image WxH mime]`, after its text.
 - Questions whose answer is not one string, boolean, number or choice of strings (a list, say):
   an ACP form has no field for them.
@@ -95,8 +96,11 @@ editor ──stdio (ACP JSON-RPC)──> tau-acp ──Unix socket (τ wire, Rem
 - **User serve args:** everything after `--` on tau-acp's command line goes to every
   `tau serve`. Examples: `--set 'permissions.ask=["bash"]'`, or `-e` for more extensions. The
   editor's agent configuration is where a user puts them.
-- **Model:** `tau serve` takes the model from τ's config (`default_model`). τ's error passes
-  through unchanged when none is set.
+- **Model:** `tau serve` takes the model from τ's config (`default_model`). Since τ 0.19 a
+  serve starts without one: the session opens with no model option, and its first message fails
+  with τ's error (`no model is configured ...; /model sets one`), passed through unchanged as
+  `-32603`. `/model NAME` in a prompt sets one, and the option appears (`config_option_update`).
+  tau-acp does not pick a model for it.
 
 ### MCP servers (τ's `mcp` built-in)
 
@@ -144,7 +148,7 @@ editor's servers:
 | `session/list` | A3 | `tau.list_sessions($TAU_HOME/sessions, cwd=…)`. Each session is `{sessionId, cwd, title?, updatedAt}`: `title` is τ's name, else the first message cut to one line of at most 80 characters, else omitted; `updatedAt` is the log's modification time, ISO 8601 UTC. `cwd` (when given) must be an absolute directory and filters exactly. No paging: no `nextCursor`, and any `cursor` that is not null gets `-32602` ("tau-acp does not page session/list"). A directory that is not a readable session (τ gives it an `error`) is left out, because ACP requires a `cwd` and the editor could not load it; each one is logged to stderr, so it is never silent. τ has no public function for `TAU_HOME`, so tau-acp reads `$TAU_HOME` (a leading `~` is `$HOME`, relative is an error), else `~/.tau`, as τ documents. |
 | `session/resume` | A3 | the same as load, without the replay. It still sends `available_commands_update` and returns `configOptions`. |
 | `session/close` | A3 | cancels the prompt in flight (which answers `cancelled`), then stops the serve (and with it the MCP servers) and removes the MCP file. `{}`; `{}` too for an unknown or already closed session. If the serve was already gone (found dead, or its process had exited) or dies during the close, everything is released all the same, and the answer is `-32603` naming why, "(the session is closed)", with `data {sessionId}`: what ran in the serve was lost. |
-| `session/set_config_option` | A3 | the one option, `model`: a `select`, `category: "model"`, `currentValue` = `CursorView.model`, options from `complete(cursor, "model", "")` (each `value` and `name` is a completion's `value`, τ's model name; if the current model is not among them it is added first, since it is a real value). An unknown `configId`, a non-select `type`, or a value that is not an option gets `-32602`. Otherwise τ's `model` command runs (as a task while events are read) and the answer is the full `configOptions`. A model change that comes from τ's side (a `/model` in a prompt) sends `config_option_update` with the full set; one the editor asked for does not (the answer carries it). If τ names no model (`CursorView.model` is `None`), `configOptions` is left out of the results and the option is not offered. |
+| `session/set_config_option` | A3 | the one option, `model`: a `select`, `category: "model"`, `currentValue` = `CursorView.model`, options from `complete(cursor, "model", "")` (each `value` and `name` is a completion's `value`, τ's model name; if the current model is not among them it is added first, since it is a real value). An unknown `configId`, a non-select `type`, or a value that is not an option gets `-32602`. Otherwise τ's `model` command runs (as a task while events are read) and the answer is the full `configOptions`. A model change that comes from τ's side (a `/model` in a prompt) sends `config_option_update` with the full set; one the editor asked for does not (the answer carries it). If τ names no model (`CursorView.model` is `None`: a session started without one, or a line whose model a `Config` cleared, τ 0.19), `configOptions` is left out of the results and the option is not offered; a model cleared from τ's side sends `config_option_update` with `configOptions: []`. |
 
 - Unknown methods get `-32601`. Unknown notifications are ignored. Any request before
   `initialize` gets `-32600`.
@@ -324,7 +328,8 @@ The cursor's line, `walk(view.at)`, is sent in order:
   - Text → `agent_message_chunk`;
   - Call → `tool_call` (status `pending`).
 - **Results** nodes → `tool_call_update` (final status).
-- **System and Config** nodes are skipped.
+- **System and Config** nodes are skipped, the unset `Config` that is a τ 0.19 session's root
+  among them. Nothing is found by node number.
 - Replay sends no `usage_update`.
 
 The response comes only after the last notification.
@@ -384,3 +389,9 @@ The response comes only after the last notification.
   - `Commands` instead of `commands()`; attributed notices; `Completion` items;
   - questions through `elicitation/create`; `usage_update`;
   - release prep (`publish.yml`); `models()` for the window and price; the `mcp` built-in in place of the relay.
+- **A5 — τ 0.19 (protocol 4):**
+  - a session without a model opens, and its first message fails with τ's error (it failed at
+    `session/new` before);
+  - a model cleared from τ's side takes the option away (`configOptions: []`);
+  - tests: the unset root is not replayed, a cursor with a reference (`/cursor_model`) is
+    followed and reloaded.

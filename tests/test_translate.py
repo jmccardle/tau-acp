@@ -217,7 +217,7 @@ def test_permission_answers():
 
 
 def view(ending, *, busy=False, auto=True, items=()):
-    return CursorView(0, 5, busy, auto, (), items, ending, None, "m", ())
+    return CursorView(0, 5, busy, auto, (), items, ending, None, "m", (), None)
 
 
 @pytest.mark.parametrize(

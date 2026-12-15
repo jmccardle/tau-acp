@@ -8,7 +8,7 @@ translates between the two. [DESIGN.md](DESIGN.md) is the contract.
 Everything runs on one machine: tau-acp, the `tau serve` processes it starts, and the files
 being edited.
 
-## Status: 0.1.0 release candidate, for τ 0.18
+## Status: 0.1.0 release candidate, for τ 0.19 (wire protocol 4)
 
 Works now:
 
@@ -16,7 +16,8 @@ Works now:
   of the conversation), `session/resume` (without it), `session/list` (a project's sessions,
   titled by name or first message, newest first, no paging) and `session/close`.
 - A `model` config option, a select of τ's configured models: change it with
-  `session/set_config_option`, or with `/model NAME` in a prompt (the editor is told).
+  `session/set_config_option`, or with `/model NAME` in a prompt (the editor is told). A session
+  with no model has no option (see Setup).
 - A `tau serve` that dies fails the pending prompt with an error naming the session; the session
   stays dead until `session/load` or `session/resume` starts it again.
 - Streamed replies and thinking, tool calls with their results and live output, and τ's
@@ -64,8 +65,9 @@ pip install ffwf-tau-acp        # brings ffwf-tau 0.18 (protocol 3)
 ```
 
 τ needs a model: set `default_model` in its config (`$TAU_HOME/config.json`, default
-`~/.tau/config.json`), because `tau serve` takes no model argument. If there is none, the
-editor sees τ's error when it creates a session.
+`~/.tau/config.json`), because `tau serve` takes no model argument. Without one (τ 0.19), a
+session still opens, with no model option, and its first message fails with τ's error saying
+so; `/model NAME` in a prompt then sets one for that session, and the option appears.
 
 ### Zed
 

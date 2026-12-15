@@ -116,13 +116,17 @@ async def test_unknown_session_prompt(env):
 
 
 @scripted
-async def test_new_session_without_a_model_fails_early(env):
+async def test_without_a_model_the_first_prompt_fails(env):
+    # τ 0.19 starts a session with no model; its first message is refused, saying how to set one.
     (env.home / "config.json").write_text("{}")
     async with agent(env) as (conn, _editor, _process):
+        session = await conn.new_session(cwd=str(env.work), mcp_servers=[])
+        assert not session.config_options
         with pytest.raises(RequestError) as caught:
-            await conn.new_session(cwd=str(env.work), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[text("hi")])
         assert caught.value.code == -32603
-        assert "no model chosen" in str(caught.value.data) or "no model chosen" in str(caught.value)
+        assert "no model is configured" in str(caught.value)
+        assert "/model" in str(caught.value)
 
 
 @scripted

@@ -136,7 +136,9 @@ class Session:
 
     def _editor(self, features: EditorFeatures) -> Editor:
         async def model_changed(model: str | None) -> None:
-            if self._announce and model is not None:
+            # A model cleared (since τ 0.19 a line can go back to none) is announced too: no
+            # options, as a session that opens without a model has.
+            if self._announce:
                 options = await self.config_options(model)
                 await self.emit({"sessionUpdate": "config_option_update", "configOptions": options})
 
