@@ -240,7 +240,7 @@ async def test_models_are_read_again_on_each_commands():
     async def nothing(*_args):
         return None
 
-    view = CursorView(0, 1, False, False, (), (), None, None, "a", ())
+    view = CursorView(0, 1, False, False, (), (), None, None, "a", (), None)
     follower = Follower(
         ModelsClient(), 0, view, Editor("/", nothing, nothing, nothing, None, False)
     )
